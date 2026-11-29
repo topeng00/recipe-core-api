@@ -38,6 +38,9 @@ CANDIDATE_MODELS = list(
 )
 MODEL_NAME = CANDIDATE_MODELS[0]
 COOKIES_PATH = BASE_DIR / "cookies.txt"
+if os.getenv("FB_COOKIES"):
+    COOKIES_PATH = Path(tempfile.gettempdir()) / "cookies.txt"
+    COOKIES_PATH.write_text(os.getenv("FB_COOKIES", ""), encoding="utf-8")
 MAX_MEDIA_BYTES = 20 * 1024 * 1024
 
 client = genai.Client(api_key=API_KEY)
