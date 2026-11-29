@@ -3,6 +3,7 @@ import json
 import mimetypes
 import os
 import re
+import socket
 import tempfile
 import time
 import urllib.error
@@ -48,7 +49,8 @@ if os.getenv("YT_COOKIES"):
     YT_COOKIES_PATH.write_text(os.getenv("YT_COOKIES", ""), encoding="utf-8")
 
 MAX_MEDIA_BYTES = 20 * 1024 * 1024
-MAX_HTML_BYTES = 2 * 1024 * 1024
+MAX_HTML_BYTES = 1 * 1024 * 1024
+FALLBACK_BUDGET_SEC = 10.0
 
 client = genai.Client(api_key=API_KEY)
 
@@ -146,6 +148,32 @@ def _is_facebook_url(url: str) -> bool:
     return any(d in host for d in ("facebook.com", "fb.watch", "fb.me"))
 
 
+def _read_bounded_stream(resp: Any, max_bytes: int, deadline: float) -> bytes:
+    try:
+        if getattr(resp, "fp", None) is not None and hasattr(resp.fp, "raw"):
+            try:
+                resp.fp.raw._sock.settimeout(4.0)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    chunks: List[bytes] = []
+    total = 0
+    while total < max_bytes:
+        if time.monotonic() > deadline:
+            break
+        try:
+            chunk = resp.read(min(16384, max_bytes - total))
+        except Exception:
+            break
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
 def _clean_vtt_text(raw: str) -> str:
     lines: List[str] = []
     prev = ""
@@ -179,7 +207,7 @@ def _try_youtube_text_only(url: str, tmp_dir: str) -> Optional[dict[str, Any]]:
         "no_warnings": True,
         "no_color": True,
         "source_address": "0.0.0.0",
-        "socket_timeout": 6,
+        "socket_timeout": 5,
         "retries": 0,
     }
     if YT_COOKIES_PATH.exists():
@@ -279,17 +307,22 @@ def _resolve_share_url(url: str) -> str:
     lower = url.lower()
     if not any(k in lower for k in ("facebook.com/share", "fb.watch", "fb.me")):
         return url
-    for use_cookies in (True, False):
-        try:
-            req = urllib.request.Request(url, headers=_build_browser_headers(url, use_cookies=use_cookies))
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                final_url = resp.geturl()
-                if final_url and "login" not in final_url.lower():
-                    _log(f"[STEP 1] Resolved URL: {final_url}")
-                    return final_url
-        except Exception as e:
-            _log(f"[STEP 1] Redirect skipped (cookies={use_cookies}): {e}")
-    return url
+    prev_timeout = socket.getdefaulttimeout()
+    socket.setdefaulttimeout(4.0)
+    try:
+        for use_cookies in (True, False):
+            try:
+                req = urllib.request.Request(url, headers=_build_browser_headers(url, use_cookies=use_cookies))
+                with urllib.request.urlopen(req, timeout=4) as resp:
+                    final_url = resp.geturl()
+                    if final_url and "login" not in final_url.lower():
+                        _log(f"[STEP 1] Resolved URL: {final_url}")
+                        return final_url
+            except Exception as e:
+                _log(f"[STEP 1] Redirect skipped (cookies={use_cookies}): {e}")
+        return url
+    finally:
+        socket.setdefaulttimeout(prev_timeout)
 
 
 def _extract_meta(raw_html: str, prop: str) -> str:
@@ -350,54 +383,66 @@ def _fetch_webpage_fallback(
     best_text = ""
     best_image = ""
     direct_video_url: Optional[str] = None
+    deadline = time.monotonic() + FALLBACK_BUDGET_SEC
+    prev_timeout = socket.getdefaulttimeout()
+    socket.setdefaulttimeout(4.0)
 
     attempts = [False, True] if (COOKIES_PATH.exists() and _is_facebook_url(url)) else [False]
-    for use_cookies in attempts:
-        try:
-            req = urllib.request.Request(url, headers=_build_browser_headers(url, use_cookies=use_cookies))
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                raw_html = resp.read(MAX_HTML_BYTES).decode("utf-8", errors="ignore")
-
-            if not direct_video_url and _is_facebook_url(url):
-                direct_video_url = _extract_fb_direct_video_url(raw_html)
-                if direct_video_url:
-                    _log("[FALLBACK] Found direct Facebook SD stream in HTML!")
-
-            og_title = _extract_meta(raw_html, "og:title")
-            og_desc = _extract_meta(raw_html, "og:description") or _extract_meta(raw_html, "description")
-            og_image = _extract_meta(raw_html, "og:image")
-            fb_texts = _extract_fb_json_texts(raw_html)
-
-            json_ld_blocks = re.findall(
-                r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
-                raw_html,
-                flags=re.IGNORECASE | re.DOTALL,
-            )
-            extra_ld = "\n".join(b.strip() for b in json_ld_blocks[:2])[:3000]
-
-            parts: List[str] = []
-            for item in [og_title, og_desc, *fb_texts, extra_ld]:
-                if item and item not in parts:
-                    parts.append(item)
-            candidate_text = "\n\n".join(parts).strip()
-
-            lower_text = candidate_text.lower()
-            is_login_wall = (
-                len(candidate_text) < 80
-                and any(
-                    m in lower_text
-                    for m in ("log in", "log into facebook", "sign up", "تسجيل الدخول")
-                )
-            )
-            if not is_login_wall and len(candidate_text) > len(best_text):
-                best_text = candidate_text
-                if og_image:
-                    best_image = og_image
-            if direct_video_url or len(best_text) >= 100:
+    try:
+        for use_cookies in attempts:
+            if time.monotonic() > deadline:
                 break
-        except Exception as e:
-            last_err = str(e)
-            _log(f"[FALLBACK] error (cookies={use_cookies}): {e}")
+            try:
+                req = urllib.request.Request(url, headers=_build_browser_headers(url, use_cookies=use_cookies))
+                with urllib.request.urlopen(req, timeout=4) as resp:
+                    raw_bytes = _read_bounded_stream(resp, MAX_HTML_BYTES, deadline)
+                    raw_html = raw_bytes.decode("utf-8", errors="ignore")
+
+                if not raw_html:
+                    continue
+
+                if not direct_video_url and _is_facebook_url(url):
+                    direct_video_url = _extract_fb_direct_video_url(raw_html)
+                    if direct_video_url:
+                        _log("[FALLBACK] Found direct Facebook SD stream in HTML!")
+
+                og_title = _extract_meta(raw_html, "og:title")
+                og_desc = _extract_meta(raw_html, "og:description") or _extract_meta(raw_html, "description")
+                og_image = _extract_meta(raw_html, "og:image")
+                fb_texts = _extract_fb_json_texts(raw_html)
+
+                json_ld_blocks = re.findall(
+                    r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+                    raw_html,
+                    flags=re.IGNORECASE | re.DOTALL,
+                )
+                extra_ld = "\n".join(b.strip() for b in json_ld_blocks[:2])[:3000]
+
+                parts: List[str] = []
+                for item in [og_title, og_desc, *fb_texts, extra_ld]:
+                    if item and item not in parts:
+                        parts.append(item)
+                candidate_text = "\n\n".join(parts).strip()
+
+                lower_text = candidate_text.lower()
+                is_login_wall = (
+                    len(candidate_text) < 80
+                    and any(
+                        m in lower_text
+                        for m in ("log in", "log into facebook", "sign up", "تسجيل الدخول")
+                    )
+                )
+                if not is_login_wall and len(candidate_text) > len(best_text):
+                    best_text = candidate_text
+                    if og_image:
+                        best_image = og_image
+                if direct_video_url or len(best_text) >= 100:
+                    break
+            except Exception as e:
+                last_err = str(e)
+                _log(f"[FALLBACK] error (cookies={use_cookies}): {e}")
+    finally:
+        socket.setdefaulttimeout(prev_timeout)
 
     if not direct_video_url and (not best_text or len(best_text) < 25):
         raise ValueError(f"تعذر قراءة محتوى الصفحة ({last_err or 'منشور مقيد أو بدون نص كافٍ'}).")
@@ -405,15 +450,16 @@ def _fetch_webpage_fallback(
     img_bytes: Optional[bytes] = None
     img_mime: Optional[str] = None
     if not direct_video_url and len(best_text) < 150 and best_image and best_image.startswith("http"):
-        try:
-            img_req = urllib.request.Request(best_image, headers={"User-Agent": BROWSER_UA})
-            with urllib.request.urlopen(img_req, timeout=4) as img_resp:
-                img_bytes = img_resp.read(4 * 1024 * 1024)
-                ctype = (img_resp.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip()
-                img_mime = ctype if ctype.startswith("image/") else "image/jpeg"
-        except Exception:
-            img_bytes = None
-            img_mime = None
+        if time.monotonic() < deadline - 1.0:
+            try:
+                img_req = urllib.request.Request(best_image, headers={"User-Agent": BROWSER_UA})
+                with urllib.request.urlopen(img_req, timeout=3) as img_resp:
+                    img_bytes = _read_bounded_stream(img_resp, 3 * 1024 * 1024, deadline)
+                    ctype = (img_resp.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip()
+                    img_mime = ctype if ctype.startswith("image/") else "image/jpeg"
+            except Exception:
+                img_bytes = None
+                img_mime = None
 
     return best_text, (best_image or None), img_bytes, img_mime, direct_video_url
 
@@ -437,7 +483,7 @@ def _call_gemini(
                     response_schema=RecipeSchema,
                     temperature=0.2,
                     thinking_config=types.ThinkingConfig(thinking_budget=0),
-                    http_options=types.HttpOptions(timeout=15_000),
+                    http_options=types.HttpOptions(timeout=12_000),
                 ),
             )
 
@@ -578,7 +624,7 @@ def extract_recipe_from_url(url: str) -> dict[str, Any]:
                 "no_warnings": True,
                 "no_color": True,
                 "source_address": "0.0.0.0",
-                "socket_timeout": 6,
+                "socket_timeout": 5,
                 "retries": 0,
                 "extractor_retries": 0,
                 "fragment_retries": 0,
@@ -658,8 +704,8 @@ def extract_recipe_from_url(url: str) -> dict[str, Any]:
             try:
                 vid_path = Path(tmp_dir) / "fb_direct.mp4"
                 vid_req = urllib.request.Request(direct_video_url, headers={"User-Agent": BROWSER_UA})
-                with urllib.request.urlopen(vid_req, timeout=8) as vresp:
-                    vid_bytes = vresp.read(MAX_MEDIA_BYTES)
+                with urllib.request.urlopen(vid_req, timeout=6) as vresp:
+                    vid_bytes = _read_bounded_stream(vresp, MAX_MEDIA_BYTES, time.monotonic() + 8.0)
                 if len(vid_bytes) > 50_000:
                     vid_path.write_bytes(vid_bytes)
                     ctx = (
