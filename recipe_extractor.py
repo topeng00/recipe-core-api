@@ -22,25 +22,27 @@ load_dotenv(BASE_DIR / ".env")
 
 API_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
 if not API_KEY:
-    raise RuntimeError("لم يتم العثور على GEMINI_API_KEY داخل ملف .env")
+    raise RuntimeError("لم يتم العثور على GEMINI_API_KEY داخل متغيرات البيئة أو ملف .env")
 
-PRIMARY_MODEL = (os.getenv("GEMINI_MODEL") or "gemini-3.7-flash").strip()
+PRIMARY_MODEL = (os.getenv("GEMINI_MODEL") or "gemini-3.5-flash").strip()
 CANDIDATE_MODELS = list(
     dict.fromkeys(
         [
             PRIMARY_MODEL,
-            "gemini-3.7-flash",
-            "gemini-3.6-flash",
             "gemini-3.5-flash",
+            "gemini-3.6-flash",
+            "gemini-3.7-flash",
             "gemini-3.5-flash-lite",
         ]
     )
 )
 MODEL_NAME = CANDIDATE_MODELS[0]
+
 COOKIES_PATH = BASE_DIR / "cookies.txt"
 if os.getenv("FB_COOKIES"):
     COOKIES_PATH = Path(tempfile.gettempdir()) / "cookies.txt"
     COOKIES_PATH.write_text(os.getenv("FB_COOKIES", ""), encoding="utf-8")
+
 MAX_MEDIA_BYTES = 20 * 1024 * 1024
 
 client = genai.Client(api_key=API_KEY)
@@ -172,7 +174,7 @@ def _try_youtube_text_only(url: str, tmp_dir: str) -> Optional[dict[str, Any]]:
         "no_warnings": True,
         "no_color": True,
         "source_address": "0.0.0.0",
-        "socket_timeout": 15,
+        "socket_timeout": 12,
         "retries": 1,
     }
     try:
@@ -426,7 +428,7 @@ def _call_gemini(
                     response_schema=RecipeSchema,
                     temperature=0.2,
                     thinking_config=types.ThinkingConfig(thinking_budget=0),
-                    http_options=types.HttpOptions(timeout=25_000),
+                    http_options=types.HttpOptions(timeout=20_000),
                 ),
             )
 
@@ -567,7 +569,7 @@ def extract_recipe_from_url(url: str) -> dict[str, Any]:
                 "no_warnings": True,
                 "no_color": True,
                 "source_address": "0.0.0.0",
-                "socket_timeout": 15,
+                "socket_timeout": 12,
                 "retries": 1,
                 "extractor_retries": 1,
                 "fragment_retries": 1,
@@ -590,6 +592,10 @@ def extract_recipe_from_url(url: str) -> dict[str, Any]:
             yt_attempts.append(("fb-no-cookies", _make_opts(False, fb_fmt)))
         else:
             yt_attempts.append(("generic-light", _make_opts(False, "worstaudio/bestaudio/worst[height<=480]/worst")))
+
+        # تخطي yt-dlp في منشورات فيسبوك النصية لتسريع الاستجابة على Vercel
+        if is_fb and "/share/p/" in url.lower():
+            yt_attempts = []
 
         info = None
         yt_error_msg: Optional[str] = None
