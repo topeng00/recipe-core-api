@@ -48,6 +48,7 @@ if os.getenv("YT_COOKIES"):
     YT_COOKIES_PATH.write_text(os.getenv("YT_COOKIES", ""), encoding="utf-8")
 
 MAX_MEDIA_BYTES = 20 * 1024 * 1024
+MAX_HTML_BYTES = 2 * 1024 * 1024
 
 client = genai.Client(api_key=API_KEY)
 
@@ -178,8 +179,8 @@ def _try_youtube_text_only(url: str, tmp_dir: str) -> Optional[dict[str, Any]]:
         "no_warnings": True,
         "no_color": True,
         "source_address": "0.0.0.0",
-        "socket_timeout": 12,
-        "retries": 1,
+        "socket_timeout": 6,
+        "retries": 0,
     }
     if YT_COOKIES_PATH.exists():
         sub_opts["cookiefile"] = str(YT_COOKIES_PATH)
@@ -281,7 +282,7 @@ def _resolve_share_url(url: str) -> str:
     for use_cookies in (True, False):
         try:
             req = urllib.request.Request(url, headers=_build_browser_headers(url, use_cookies=use_cookies))
-            with urllib.request.urlopen(req, timeout=6) as resp:
+            with urllib.request.urlopen(req, timeout=5) as resp:
                 final_url = resp.geturl()
                 if final_url and "login" not in final_url.lower():
                     _log(f"[STEP 1] Resolved URL: {final_url}")
@@ -354,8 +355,8 @@ def _fetch_webpage_fallback(
     for use_cookies in attempts:
         try:
             req = urllib.request.Request(url, headers=_build_browser_headers(url, use_cookies=use_cookies))
-            with urllib.request.urlopen(req, timeout=7) as resp:
-                raw_html = resp.read().decode("utf-8", errors="ignore")
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                raw_html = resp.read(MAX_HTML_BYTES).decode("utf-8", errors="ignore")
 
             if not direct_video_url and _is_facebook_url(url):
                 direct_video_url = _extract_fb_direct_video_url(raw_html)
@@ -406,7 +407,7 @@ def _fetch_webpage_fallback(
     if not direct_video_url and len(best_text) < 150 and best_image and best_image.startswith("http"):
         try:
             img_req = urllib.request.Request(best_image, headers={"User-Agent": BROWSER_UA})
-            with urllib.request.urlopen(img_req, timeout=5) as img_resp:
+            with urllib.request.urlopen(img_req, timeout=4) as img_resp:
                 img_bytes = img_resp.read(4 * 1024 * 1024)
                 ctype = (img_resp.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip()
                 img_mime = ctype if ctype.startswith("image/") else "image/jpeg"
@@ -436,7 +437,7 @@ def _call_gemini(
                     response_schema=RecipeSchema,
                     temperature=0.2,
                     thinking_config=types.ThinkingConfig(thinking_budget=0),
-                    http_options=types.HttpOptions(timeout=20_000),
+                    http_options=types.HttpOptions(timeout=15_000),
                 ),
             )
 
@@ -577,10 +578,10 @@ def extract_recipe_from_url(url: str) -> dict[str, Any]:
                 "no_warnings": True,
                 "no_color": True,
                 "source_address": "0.0.0.0",
-                "socket_timeout": 12,
-                "retries": 1,
-                "extractor_retries": 1,
-                "fragment_retries": 1,
+                "socket_timeout": 6,
+                "retries": 0,
+                "extractor_retries": 0,
+                "fragment_retries": 0,
                 "http_headers": {"User-Agent": BROWSER_UA},
             }
             if use_cookies:
@@ -657,7 +658,7 @@ def extract_recipe_from_url(url: str) -> dict[str, Any]:
             try:
                 vid_path = Path(tmp_dir) / "fb_direct.mp4"
                 vid_req = urllib.request.Request(direct_video_url, headers={"User-Agent": BROWSER_UA})
-                with urllib.request.urlopen(vid_req, timeout=12) as vresp:
+                with urllib.request.urlopen(vid_req, timeout=8) as vresp:
                     vid_bytes = vresp.read(MAX_MEDIA_BYTES)
                 if len(vid_bytes) > 50_000:
                     vid_path.write_bytes(vid_bytes)
