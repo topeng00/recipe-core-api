@@ -43,6 +43,10 @@ if os.getenv("FB_COOKIES"):
     COOKIES_PATH = Path(tempfile.gettempdir()) / "cookies.txt"
     COOKIES_PATH.write_text(os.getenv("FB_COOKIES", ""), encoding="utf-8")
 
+YT_COOKIES_PATH = Path(tempfile.gettempdir()) / "yt_cookies.txt"
+if os.getenv("YT_COOKIES"):
+    YT_COOKIES_PATH.write_text(os.getenv("YT_COOKIES", ""), encoding="utf-8")
+
 MAX_MEDIA_BYTES = 20 * 1024 * 1024
 
 client = genai.Client(api_key=API_KEY)
@@ -177,6 +181,8 @@ def _try_youtube_text_only(url: str, tmp_dir: str) -> Optional[dict[str, Any]]:
         "socket_timeout": 12,
         "retries": 1,
     }
+    if YT_COOKIES_PATH.exists():
+        sub_opts["cookiefile"] = str(YT_COOKIES_PATH)
     try:
         with yt_dlp.YoutubeDL(sub_opts) as ydl:
             info = ydl.extract_info(url, download=True)
@@ -222,12 +228,14 @@ def _try_youtube_text_only(url: str, tmp_dir: str) -> Optional[dict[str, Any]]:
 
 
 def _parse_cookie_header_for_url(url: str) -> Optional[str]:
-    if not COOKIES_PATH.exists():
-        return None
     host = (urllib.parse.urlparse(url).hostname or "").lower()
+    is_yt = _is_youtube_url(url)
+    cookie_file = YT_COOKIES_PATH if (is_yt and YT_COOKIES_PATH.exists()) else COOKIES_PATH
+    if not cookie_file.exists():
+        return None
     pairs: List[str] = []
     try:
-        with open(COOKIES_PATH, "r", encoding="utf-8", errors="ignore") as f:
+        with open(cookie_file, "r", encoding="utf-8", errors="ignore") as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -575,16 +583,19 @@ def extract_recipe_from_url(url: str) -> dict[str, Any]:
                 "fragment_retries": 1,
                 "http_headers": {"User-Agent": BROWSER_UA},
             }
-            if use_cookies and COOKIES_PATH.exists() and not is_yt:
-                opts["cookiefile"] = str(COOKIES_PATH)
+            if use_cookies:
+                if is_yt and YT_COOKIES_PATH.exists():
+                    opts["cookiefile"] = str(YT_COOKIES_PATH)
+                elif not is_yt and COOKIES_PATH.exists():
+                    opts["cookiefile"] = str(COOKIES_PATH)
             return opts
 
         yt_attempts: List[tuple[str, dict[str, Any]]] = []
         if is_yt:
-            yt_attempts.append((
-                "youtube-light-audio",
-                _make_opts(False, "worstaudio[ext=m4a]/worstaudio[ext=webm]/worstaudio/bestaudio[abr<=96]/bestaudio"),
-            ))
+            yt_fmt = "worstaudio[ext=m4a]/worstaudio[ext=webm]/worstaudio/bestaudio[abr<=96]/bestaudio"
+            if YT_COOKIES_PATH.exists():
+                yt_attempts.append(("youtube-with-cookies", _make_opts(True, yt_fmt)))
+            yt_attempts.append(("youtube-light-audio", _make_opts(False, yt_fmt)))
         elif is_fb:
             fb_fmt = "bestaudio/worst[height<=480]/best[height<=480]/worst"
             if COOKIES_PATH.exists():
